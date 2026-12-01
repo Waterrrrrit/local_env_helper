@@ -216,3 +216,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local diagnostics (including filenames used in earlier examples)
+local-report.json
+env_report.txt
+env_summary.txt
+env_summary.json
