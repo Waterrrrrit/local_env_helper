@@ -1,83 +1,79 @@
+"""Check Python imports locally without executing or sending the source."""
+
+import argparse
+import ast
+from importlib.metadata import packages_distributions
 import os
-from google import genai
-from google.genai import types
+from pathlib import Path
+import stat
+import sys
 
-def read_files(file_paths):
-    content = ""
-    for path in file_paths:
-        path = path.strip()
-        if not path:
-            continue
-        if not os.path.exists(path):
-            print(f"[경고] 파일을 찾을 수 없음: {path}")
-            continue
-        try:
-            with open(path, 'r', encoding='utf-8') as f:
-                content += f"--- 파일 시작: {path} ---\n"
-                content += f.read() + "\n"
-                content += f"--- 파일 종료: {path} ---\n\n"
-        except Exception as e:
-            print(f"[오류] 파일 읽기 실패 ({path}): {e}")
-    return content
+from env_noticer import require_local_path
 
-def analyze_environment_and_code():
-    # 1. API 키 설정 및 클라이언트 초기화
-    api_key = input("Google Gemini API Key를 입력: ").strip()
-    if not api_key:
-        print("[오류] API Key가 입력되지 않음.")
-        return
+MAX_SOURCE_BYTES = 1_048_576
 
-    # 최신 SDK의 Client 객체 생성 방식 적용
-    client = genai.Client(api_key=api_key)
 
-    # 2. 파일 경로 입력받기 (다중 파일 지원)
-    env_files_input = input("환경 요약 파일 경로를 입력 (쉼표로 구분하여 여러 개 입력 가능): ")
-    code_files_input = input("분석할 프로그램 코드 파일 경로를 입력 (쉼표로 구분하여 여러 개 입력 가능): ")
+def read_python_source(path):
+    require_local_path(str(path))
+    if path.suffix.lower() != ".py" or not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError("Expected a regular .py file.")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError("Expected a regular .py file.")
+        source = handle.read(MAX_SOURCE_BYTES + 1)
+    if len(source) > MAX_SOURCE_BYTES:
+        raise ValueError("Source file is too large.")
+    return source
 
-    env_file_paths = env_files_input.split(',')
-    code_file_paths = code_files_input.split(',')
 
-    # 3. 파일 내용 병합
-    print("\n파일을 읽는 중...")
-    env_content = read_files(env_file_paths)
-    code_content = read_files(code_file_paths)
+def get_absolute_imports(tree):
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update(name.name.partition(".")[0] for name in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            names.add(node.module.partition(".")[0])
+    return names
 
-    if not env_content or not code_content:
-        print("[오류] 분석할 환경 데이터 또는 코드 데이터가 부족함.")
-        return
 
-    # 4. Gemini API를 사용하여 분석 요청
-    prompt = f"""
-    당신은 파이썬 개발 환경 최적화 및 디버깅 전문가입니다.
-    아래 제공된 '실행 환경 요약 데이터'와 '실행할 파이썬 소스 코드'를 분석하십시오.
+def detect_unresolved(names, directory, installed):
+    known = sys.stdlib_module_names | installed
+    return sorted(
+        name for name in names - known
+        if not (directory / (name + ".py")).is_file()
+        and not (directory / name).is_dir()
+    )
 
-    [분석 목표]
-    제공된 환경에서 해당 코드를 실행할 때 발생할 수 있는 환경 종속적인 에러(예: 모듈 누락, 버전 호환성 문제, 인코딩 에러, 경로 문제, OS 한정 기능 등)를 예측하고, 각각에 대한 구체적인 해결 방법을 제시하십시오.
 
-    [데이터]
-    1. 실행 환경 요약 데이터:
-    {env_content}
-
-    2. 실행할 파이썬 소스 코드:
-    {code_content}
-    """
-
-    print("Gemini API에 분석을 요청하는 중...\n")
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path, help="One local Python source file (up to 1 MiB).")
+    parser.add_argument("--show-imports", action="store_true",
+                        help="Also print unresolved module names to this terminal.")
+    args = parser.parse_args(argv)
     try:
-        # gemini-2.5-flash 모델 사용 (최신 권장 모델)
-        response = client.models.generate_content(
-            model='gemini-2.5-flash', #필요에 따라 model 변경
-            contents=prompt,
-        )
-        
-        print("="*50)
-        print(" AI 환경 및 코드 분석 결과 ")
-        print("="*50)
-        print(response.text)
-        print("="*50)
+        tree = ast.parse(read_python_source(args.source))
+    except (SyntaxError, UnicodeError, RecursionError):
+        print("Could not parse the Python source; its contents were not displayed.", file=sys.stderr)
+        return 1
+    except (OSError, ValueError):
+        print("Select a readable, regular local .py file of at most 1 MiB.", file=sys.stderr)
+        return 1
 
-    except Exception as e:
-        print(f"[오류] API 호출 중 문제 발생: {e}")
+    names = get_absolute_imports(tree)
+    try:
+        unresolved = detect_unresolved(names, args.source.parent, set(packages_distributions()))
+    except (OSError, ValueError):
+        print("Could not inspect local package metadata.", file=sys.stderr)
+        return 1
+    print(f"Local static check: {len(names)} top-level import(s); {len(unresolved)} not detected.")
+    if args.show_imports and unresolved:
+        print("Not detected:", ", ".join(unresolved))
+    print("Dynamic and relative imports are not checked.")
+    return 0
+
 
 if __name__ == "__main__":
-    analyze_environment_and_code()
+    raise SystemExit(main())
